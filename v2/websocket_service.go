@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/adshao/go-binance/v2/common/websocket"
@@ -1170,4 +1171,226 @@ func getWsApiEndpoint() string {
 		return BaseWsApiTestnetURL
 	}
 	return BaseWsApiMainURL
+}
+
+const (
+	// MaxUsersPerConnection defines the maximum number of users that can subscribe on a single WebSocket connection
+	MaxUsersPerConnection = 1000
+
+	// MaxTotalUsers defines the maximum total number of users that can be subscribed in a single call
+	// This limit protects against excessive connection creation and respects Binance's connection limits
+	MaxTotalUsers = 10000
+)
+
+// UserCredential contains API credentials for a single user
+type UserCredential struct {
+	ApiKey    string
+	SecretKey string
+}
+
+// SubscriptionResult contains the result of a user subscription attempt
+type SubscriptionResult struct {
+	ApiKey         string
+	Success        bool
+	Error          error
+	SubscriptionID int64 // subscription ID returned by Binance if successful
+}
+
+// WsMultiUserDataHandler handles user data events with API key identification
+// The apiKey parameter identifies which user the event belongs to
+type WsMultiUserDataHandler func(apiKey string, event *WsUserDataEvent)
+
+// ConnectionErrorType defines the type of connection error
+type ConnectionErrorType int
+
+const (
+	// ConnectionErrorTypeGeneral represents a general connection error
+	ConnectionErrorTypeGeneral ConnectionErrorType = iota
+	// ConnectionErrorTypeSubscriptionLimit represents reaching the subscription limit (65535)
+	ConnectionErrorTypeSubscriptionLimit
+	// ConnectionErrorTypeRead represents a read error
+	ConnectionErrorTypeRead
+	// ConnectionErrorTypeWrite represents a write error
+	ConnectionErrorTypeWrite
+)
+
+// ConnectionError represents an error associated with a specific connection
+type ConnectionError struct {
+	ConnectionID int
+	ErrorType    ConnectionErrorType
+	Err          error
+}
+
+func (e *ConnectionError) Error() string {
+	return fmt.Sprintf("connection %d error (%v): %v", e.ConnectionID, e.ErrorType, e.Err)
+}
+
+// IsSubscriptionLimitError checks if the error is due to subscription limit
+func (e *ConnectionError) IsSubscriptionLimitError() bool {
+	return e.ErrorType == ConnectionErrorTypeSubscriptionLimit
+}
+
+// ConnectionInfo provides information about a WebSocket connection
+type ConnectionInfo struct {
+	ID                  int      // Connection identifier
+	ActiveSubscriptions int      // Number of currently active subscriptions
+	TotalSubscriptions  int      // Total subscriptions in connection lifetime (including unsubscribed)
+	Users               []string // API keys of users subscribed on this connection
+}
+
+// MultiUserDataManager manages multiple user data stream subscriptions across multiple WebSocket connections
+type MultiUserDataManager struct {
+	connections      []*userConnection
+	userConnMap      map[string]int // apiKey -> connection index
+	mu               sync.RWMutex
+	doneC            chan struct{}
+	stopC            chan struct{}
+	stopped          bool
+	handler          WsMultiUserDataHandler
+	errHandler       ErrHandler
+	keyType          string
+	timeOffset       int64
+	initialResults   []SubscriptionResult
+	subscribeResCh   chan subscribeResult
+	resultsCollected bool
+}
+
+// userConnection represents a single WebSocket connection managing multiple user subscriptions
+type userConnection struct {
+	id                  int
+	conn                *gorilla.Conn
+	subscriptionMap     map[int64]string // subscriptionId -> apiKey
+	userSubscriptionMap map[string]int64 // apiKey -> subscriptionId
+	activeCount         int
+	totalCount          int
+	mu                  sync.RWMutex
+	doneC               chan struct{}
+	stopC               chan struct{}
+}
+
+// subscribeResult is used to communicate subscription results
+type subscribeResult struct {
+	result SubscriptionResult
+	connID int
+}
+
+// WsMultiUserDataServeSignature subscribes to user data streams for multiple users using signature-based authentication.
+// It automatically manages multiple WebSocket connections when the number of users exceeds MaxUsersPerConnection (1000).
+//
+// This function handles up to MaxTotalUsers (10000) users. For more users, call this function multiple times.
+//
+// Parameters:
+//   - credentials: API credentials for all users to subscribe
+//   - keyType: Signature type ("HMAC", "RSA", "ED25519"), applies to all users
+//   - timeOffset: Time offset in milliseconds, applies to all users
+//   - handler: Event handler that receives apiKey and event for each user data update
+//   - errHandler: Error handler for connection and subscription errors (receives *ConnectionError for connection-specific errors)
+//
+// Returns:
+//   - manager: Manager for controlling subscriptions and connections
+//   - err: Error during initialization (connection creation, etc.)
+//
+// Example:
+//
+//	credentials := []binance.UserCredential{
+//	    {ApiKey: "key1", SecretKey: "secret1"},
+//	    {ApiKey: "key2", SecretKey: "secret2"},
+//	}
+//
+//	errHandler := func(err error) {
+//	    if connErr, ok := err.(*binance.ConnectionError); ok {
+//	        if connErr.IsSubscriptionLimitError() {
+//	            manager.ReconnectConnection(connErr.ConnectionID)
+//	        }
+//	    }
+//	}
+//
+//	manager, err := binance.WsMultiUserDataServeSignature(
+//	    credentials, "", 0, handler, errHandler,
+//	)
+//	if err != nil {
+//	    log.Fatal(err)
+//	}
+//
+//	// Check initial subscription results
+//	for _, result := range manager.GetInitialResults() {
+//	    if !result.Success {
+//	        log.Printf("Failed: %s - %v\n", result.ApiKey, result.Error)
+//	    }
+//	}
+//
+//	// ... use manager methods ...
+//	manager.Stop()
+//	<-manager.Done()
+func WsMultiUserDataServeSignature(
+	credentials []UserCredential,
+	keyType string,
+	timeOffset int64,
+	handler WsMultiUserDataHandler,
+	errHandler ErrHandler,
+) (*MultiUserDataManager, error) {
+	// Validate input
+	if len(credentials) == 0 {
+		return nil, errors.New("no credentials provided")
+	}
+	if len(credentials) > MaxTotalUsers {
+		return nil, fmt.Errorf("number of users (%d) exceeds maximum allowed (%d)", len(credentials), MaxTotalUsers)
+	}
+
+	// Create manager
+	manager := &MultiUserDataManager{
+		connections:    make([]*userConnection, 0),
+		userConnMap:    make(map[string]int),
+		doneC:          make(chan struct{}),
+		stopC:          make(chan struct{}),
+		handler:        handler,
+		errHandler:     errHandler,
+		keyType:        keyType,
+		timeOffset:     timeOffset,
+		subscribeResCh: make(chan subscribeResult, len(credentials)),
+	}
+
+	// Calculate number of connections needed
+	numConnections := (len(credentials) + MaxUsersPerConnection - 1) / MaxUsersPerConnection
+
+	// Create connections and subscribe users
+	for i := 0; i < numConnections; i++ {
+		start := i * MaxUsersPerConnection
+		end := start + MaxUsersPerConnection
+		if end > len(credentials) {
+			end = len(credentials)
+		}
+		batch := credentials[start:end]
+
+		// Create connection for this batch
+		conn, err := manager.createConnection(i, batch)
+		if err != nil {
+			// Cleanup: close all previously created connections
+			for _, c := range manager.connections {
+				close(c.stopC)
+				c.conn.Close()
+			}
+			return nil, fmt.Errorf("failed to create connection %d: %w", i, err)
+		}
+
+		manager.connections = append(manager.connections, conn)
+	}
+
+	// Monitor all connections
+	go manager.monitorConnections()
+
+	return manager, nil
+}
+
+// subscriptionResponse represents the response from userDataStream.subscribe.signature request
+type subscriptionResponse struct {
+	ID     string `json:"id"`
+	Status int    `json:"status"`
+	Result struct {
+		SubscriptionID int64 `json:"subscriptionId"`
+	} `json:"result"`
+	Error *struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+	} `json:"error,omitempty"`
 }
