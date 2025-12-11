@@ -40,6 +40,9 @@ const (
 	// UserDataStreamSubscribeSignatureSpotWsApiMethod define method for user data stream subscription via websocket API with signature
 	UserDataStreamSubscribeSignatureSpotWsApiMethod WsApiMethodType = "userDataStream.subscribe.signature"
 
+	// UserDataStreamUnsubscribeSignatureSpotWsApiMethod define method for user data stream unsubscription via websocket API with signature
+	UserDataStreamUnsubscribeSignatureSpotWsApiMethod WsApiMethodType = "userDataStream.unsubscribe.signature"
+
 	// OrderPlaceSpotWsApiMethod define method for creation order via websocket API
 	OrderPlaceSpotWsApiMethod WsApiMethodType = "order.place"
 
